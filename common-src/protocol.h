@@ -84,6 +84,12 @@ typedef struct
     protocol_radar_config_t radar_config; /**< Acquisition parameters, authoritative for the host */
 } protocol_rtt_info_t;
 
+/** Non-blocking read of received command bytes; returns the number of bytes read */
+typedef uint32_t (* protocol_read_callback_t)(uint8_t* buffer, uint32_t buffer_size);
+
+/** Writes a whole Terminal Frame; returns true only if every byte was written */
+typedef bool (* protocol_write_callback_t)(const uint8_t* buffer, uint32_t buffer_size);
+
 /*******************************************************************************
 * Function Prototypes
 *******************************************************************************/
@@ -127,6 +133,46 @@ void protocol_set_sensor_info(const char* sensor_name, const char* driver_versio
  * @param info Description of the stream, or NULL to stop reporting one.
  */
 void protocol_set_rtt_info(const protocol_rtt_info_t* info);
+
+/**
+ * @brief Routes the Terminal Frames through the given transport instead of the platform UART.
+ *
+ * Without a registered transport, commands are read from the platform UART and Terminal Frames
+ * are written with printf, so an application that never calls this is unchanged. Once a write
+ * callback is registered, stdout is free for debug messages and the protocol logs host state
+ * changes and CRC errors there.
+ *
+ * @param read_callback Non-blocking read of received command bytes, or NULL to read nothing.
+ * @param write_callback Writes a whole Terminal Frame, or NULL to write with printf.
+ */
+void protocol_set_transport(protocol_read_callback_t read_callback,
+                            protocol_write_callback_t write_callback);
+
+/**
+ * @brief Tells whether the host may receive stream frames.
+ *
+ * The host becomes ready once the complete get_info reply to its GET_INFO has been written.
+ *
+ * @return true if radar frames may be sent to the host.
+ */
+bool protocol_host_ready(void);
+
+/**
+ * @brief Identifies the current streaming session.
+ *
+ * A session starts when a GET_INFO makes the host ready while it was not. A repeated GET_INFO
+ * while the host is ready continues the session.
+ *
+ * @return Number of sessions started since boot; changes only when a new session starts.
+ */
+uint32_t protocol_host_session(void);
+
+/**
+ * @brief Stops the stream until the host sends GET_INFO again.
+ *
+ * Called when the host closes the port, the link leaves its connected state, or a write fails.
+ */
+void protocol_clear_host_ready(void);
 
 /**
  * @brief Sets the zoning configuration.
@@ -184,8 +230,8 @@ void protocol_print_frames_dropped(uint32_t frames_dropped);
  *
  * This function processes the protocol tasks and should be called
  * periodically (e.g., in the main loop) to ensure proper protocol operation.
- * It reads data from the serial port, parses incoming frames, and dispatches
- * complete frames to the command handler.
+ * It reads data from the registered transport or the serial port, parses incoming
+ * frames, and dispatches complete frames to the command handler.
  *
  * This function is non-blocking and maintains internal state between calls.
  * @param counter The current timestamp or counter value.

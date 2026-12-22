@@ -26,9 +26,13 @@
 #include <string.h>
 #include <stdarg.h>
 #include "common.h"
+#if defined(XENSIV_PLATFORM_ARMINO)
+#include "armino_protocol.h"
+#elif !defined(COMPONENT_MTB_HAL)
 #include "cyhal.h"
 #include "cyhal_system.h"
 #include "cy_retarget_io.h"
+#endif
 #include "protocol.h"
 
 /*******************************************************************************
@@ -37,6 +41,9 @@
 
 /** Mask for circular buffer index wrapping (size must be power of 2) */
 #define BUFFER_INDEX_MASK   (PROTOCOL_BUFFER_SIZE - 1)
+
+/** Largest Terminal Frame part formatted for a registered write callback, including the NUL */
+#define PROTOCOL_OUTPUT_BUFFER_SIZE (1024U)
 
 /*******************************************************************************
 * Static Variables
@@ -70,6 +77,11 @@ static const char* protocol_sensor_driver_version = NULL;
 static bool protocol_sensor_is_configurable = false;
 static float protocol_sensor_crystal_freq_mhz = 0.0f;
 static const protocol_rtt_info_t* protocol_rtt_info = NULL;
+static protocol_read_callback_t protocol_read_callback = NULL;
+static protocol_write_callback_t protocol_write_callback = NULL;
+static bool protocol_host_is_ready = false;
+/** Number of streaming sessions so far; a session starts when the host becomes ready. */
+static uint32_t protocol_host_session_number = 0U;
 
 /*******************************************************************************
 * Static Function Prototypes
@@ -77,12 +89,15 @@ static const protocol_rtt_info_t* protocol_rtt_info = NULL;
 
 static uint16_t buffer_get_available_bytes(void);
 static uint8_t buffer_read_byte(void);
+static void buffer_write_byte(uint8_t byte);
 static void read_serial_data(void);
 static uint32_t process_message(protocol_message_t* message, uint32_t counter);
 static uint32_t command_handler(protocol_message_t* message, uint32_t counter);
 static uint16_t calculate_crc(const uint8_t* data, uint16_t length);
 static uint32_t get_system_clock_frequency(void);
 static const char* get_system_cpu_type(void);
+static bool protocol_printf(const char* format, ...);
+static void print_wrapped(const char* key, const char* format, va_list args);
 
 /*******************************************************************************
 * Function Implementations
@@ -103,6 +118,7 @@ void protocol_set_app_info(const char* app_name, const char* version, const char
     // Initialize parser state
     parser_state = PROTOCOL_STATE_WAIT_SYNC;
     payload_bytes_received = 0;
+    protocol_host_is_ready = false;
 
     // Clear the message structure
     memset(&current_message, 0, sizeof(protocol_message_t));
@@ -124,6 +140,39 @@ void protocol_set_rtt_info(const protocol_rtt_info_t* info)
 }
 
 
+void protocol_set_transport(protocol_read_callback_t read_callback,
+                            protocol_write_callback_t write_callback)
+{
+    protocol_read_callback = read_callback;
+    protocol_write_callback = write_callback;
+}
+
+
+bool protocol_host_ready(void)
+{
+    return protocol_host_is_ready;
+}
+
+
+uint32_t protocol_host_session(void)
+{
+    return protocol_host_session_number;
+}
+
+
+void protocol_clear_host_ready(void)
+{
+    if (protocol_host_is_ready)
+    {
+        protocol_host_is_ready = false;
+        if (protocol_write_callback != NULL)
+        {
+            printf("[protocol] host not ready: stream stopped until the next GET_INFO\r\n");
+        }
+    }
+}
+
+
 void protocol_set_zone_config(const algo_zoning_event_t* config)
 {
     zoning_config = config;
@@ -140,9 +189,7 @@ void protocol_print_info(const char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    printf("{\"info\":\"");
-    vprintf(format, args);
-    printf("\"}\n");
+    print_wrapped("info", format, args);
     va_end(args);
 }
 
@@ -151,16 +198,75 @@ void protocol_print_error(const char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    printf("{\"error\":\"");
-    vprintf(format, args);
-    printf("\"}\n");
+    print_wrapped("error", format, args);
     va_end(args);
 }
 
 
 void protocol_print_frames_dropped(uint32_t frames_dropped)
 {
-    printf("{\"frames_dropped\": %" PRIu32 "}\n", frames_dropped);
+    (void)protocol_printf("{\"frames_dropped\": %" PRIu32 "}\n", frames_dropped);
+}
+
+
+/**
+ * @brief Writes a `{"<key>":"<message>"}` Terminal Frame.
+ *
+ * Without a write callback, it prints the message unbuffered, as before transports existed.
+ * With one, it formats the whole line first, so that it reaches the transport in one write.
+ */
+static void print_wrapped(const char* key, const char* format, va_list args)
+{
+    if (protocol_write_callback == NULL)
+    {
+        printf("{\"%s\":\"", key);
+        vprintf(format, args);
+        printf("\"}\n");
+        return;
+    }
+
+    char message[PROTOCOL_OUTPUT_BUFFER_SIZE];
+    int length = vsnprintf(message, sizeof(message), format, args);
+    (void)protocol_printf("{\"%s\":\"%.*s\"}\n", key, (length < 0) ? 0 : length, message);
+}
+
+
+/**
+ * @brief Formats a Terminal Frame part and writes it to the transport, or prints it.
+ *
+ * @return true if the whole part was written; false if formatting or the write failed, or the
+ *         part did not fit the output buffer of a write callback.
+ */
+static bool protocol_printf(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+
+    if (protocol_write_callback == NULL)
+    {
+        int printed_length = vprintf(format, args);
+        va_end(args);
+        return printed_length >= 0;
+    }
+
+    char message[PROTOCOL_OUTPUT_BUFFER_SIZE];
+    int length = vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    if (length < 0)
+    {
+        return false;
+    }
+
+    uint32_t bytes_to_write = (uint32_t)length;
+    bool is_truncated = (bytes_to_write >= sizeof(message));
+    if (is_truncated)
+    {
+        bytes_to_write = sizeof(message) - 1U;
+    }
+
+    bool is_written = protocol_write_callback((const uint8_t*)message, bytes_to_write);
+    return is_written && !is_truncated;
 }
 
 
@@ -262,16 +368,38 @@ void protocol_handler(uint32_t counter)
 
 
 /**
- * @brief Read available data from serial port into circular buffer.
+ * @brief Read available data from the transport or the serial port into the circular buffer.
  *
- * This function uses non-blocking UART reads by accessing the cy_retarget_io
- * UART object directly. It checks for available data before attempting to read.
+ * A registered read callback replaces the platform UART. Without one, this function uses
+ * non-blocking UART reads by accessing the cy_retarget_io UART object directly. It checks for
+ * available data before attempting to read.
  */
 static void read_serial_data(void)
 {
     uint8_t byte;
 
+    if (protocol_read_callback != NULL)
+    {
+        uint8_t received[PROTOCOL_BUFFER_SIZE];
+        uint32_t received_length = protocol_read_callback(received, sizeof(received));
+        if (received_length > sizeof(received))
+        {
+            received_length = sizeof(received);
+        }
+        for (uint32_t byte_index = 0U; byte_index < received_length; byte_index++)
+        {
+            buffer_write_byte(received[byte_index]);
+        }
+        return;
+    }
+
     // Read all available bytes from UART (non-blocking)
+    #if defined(XENSIV_PLATFORM_ARMINO)
+    while (armino_protocol_read_byte(&byte))
+    {
+        buffer_write_byte(byte);
+    }
+    #elif !defined(COMPONENT_MTB_HAL)
     while (cyhal_uart_readable(&cy_retarget_io_uart_obj) > 0)
     {
         // Attempt non-blocking read (timeout = 0)
@@ -283,21 +411,32 @@ static void read_serial_data(void)
             break;
         }
 
-        // Check if buffer is full
-        uint16_t current_write_idx = write_idx;
-        uint16_t current_read_idx = read_idx;
-        if (((current_write_idx + 1) & BUFFER_INDEX_MASK) == current_read_idx)
-        {
-            // Buffer full - discard oldest byte to make room
-            current_read_idx = (current_read_idx + 1) & BUFFER_INDEX_MASK;
-            read_idx = current_read_idx;
-        }
-
-        // Write byte to circular buffer
-        rx_buffer[current_write_idx] = byte;
-        current_write_idx = (current_write_idx + 1) & BUFFER_INDEX_MASK;
-        write_idx = current_write_idx;
+        buffer_write_byte(byte);
     }
+    #else // if defined(XENSIV_PLATFORM_ARMINO)
+    // the MTB HAL platform has no default command UART; it needs a registered transport
+    (void)byte;
+    #endif // if defined(XENSIV_PLATFORM_ARMINO)
+}
+
+
+/**
+ * @brief Write one byte to the circular buffer, discarding the oldest byte when it is full.
+ */
+static void buffer_write_byte(uint8_t byte)
+{
+    uint16_t current_write_idx = write_idx;
+    uint16_t current_read_idx = read_idx;
+    if (((current_write_idx + 1) & BUFFER_INDEX_MASK) == current_read_idx)
+    {
+        // Buffer full - discard oldest byte to make room
+        current_read_idx = (current_read_idx + 1) & BUFFER_INDEX_MASK;
+        read_idx = current_read_idx;
+    }
+
+    rx_buffer[current_write_idx] = byte;
+    current_write_idx = (current_write_idx + 1) & BUFFER_INDEX_MASK;
+    write_idx = current_write_idx;
 }
 
 
@@ -356,10 +495,26 @@ static uint32_t process_message(protocol_message_t* message, uint32_t counter)
         return command_handler(message, counter);
     }
 
+    // stdout carries the Terminal Frames unless a transport is registered, so log only then
+    if (protocol_write_callback != NULL)
+    {
+        printf("[protocol] CRC error: sync=0x%02X cmd=0x%02X len=%u received=0x%04X calculated=0x%04X\r\n",
+               message->sync,
+               message->cmd_id,
+               message->payload_length,
+               message->crc,
+               calculated_crc);
+    }
+
     return 0;
 }
 
 
+/**
+ * @brief Sends the get_info reply and, once every part of it is written, makes the host ready.
+ *
+ * A repeated GET_INFO re-sends the reply and keeps a running stream going.
+ */
 static void handle_get_info(void)
 {
     const char* name = protocol_app_name != NULL ? protocol_app_name : "Radar Application";
@@ -367,28 +522,31 @@ static void handle_get_info(void)
     const char* build = protocol_app_build != NULL ? protocol_app_build : "000000";
     const char* cpu = get_system_cpu_type();
     uint32_t cpu_freq = get_system_clock_frequency();
+    bool is_written;
 
-    printf("{\"version\": \"%s\", \"name\": \"%s\", \"build\": \"%s\", \"cpu_freq\": %" PRIu32 ", \"cpu\": \"%s\"",
-           version,
-           name,
-           build,
-           cpu_freq,
-           cpu);
+    // stop at the first failed part: the host is gone and each further write would wait for it
+    is_written = protocol_printf(
+        "{\"version\": \"%s\", \"name\": \"%s\", \"build\": \"%s\", \"cpu_freq\": %" PRIu32 ", \"cpu\": \"%s\"",
+        version,
+        name,
+        build,
+        cpu_freq,
+        cpu);
 
-    printf(
+    is_written = is_written && protocol_printf(
         ",\"event_info\":{\"types\":{\"azimuth_clutter\":\"zones\",\"elevation_clutter\":\"zones\"}, \"detection_type_mapping\":{\"1\":\"ULP\", \"2\":\"RD\", \"3\":\"ULP Clustered\"}}");
 
-    printf(
+    is_written = is_written && protocol_printf(
         ",\"sensor_info\":{\"driver_version\":\"%s\",\"name\": \"%s\", \"is_configurable\": %s, \"xtal_mhz\": %.2f}",
         protocol_sensor_driver_version != NULL ? protocol_sensor_driver_version : "Unknown",
         protocol_sensor_name != NULL ? protocol_sensor_name : "BGT60CUTRXX",
         protocol_sensor_is_configurable ? "true" : "false",
         protocol_sensor_crystal_freq_mhz);
 
-    if (protocol_rtt_info != NULL)
+    if (is_written && (protocol_rtt_info != NULL))
     {
         // the key order of data_and_payload_length_bytes defines the on-wire section order
-        printf(
+        is_written = protocol_printf(
             ",\"rtt\":{\"addr\": \"0x%08" PRIXPTR "\", \"data_and_payload_length_bytes\":{\"adc\": %" PRIu32 ", \"rfft\": %" PRIu32 ", \"dfft\": %" PRIu32 "}, \"msb_aligned\": %s, \"radar_config\":{\"num_tx\": %" PRIu32 ", \"num_rx\": %" PRIu32 ", \"num_chirps\": %" PRIu32 ", \"num_samples_per_chirp\": %" PRIu32 ", \"range_resolution_m\": %.6f}}",
             protocol_rtt_info->control_block,
             protocol_rtt_info->adc_length_bytes,
@@ -402,7 +560,17 @@ static void handle_get_info(void)
             (double)protocol_rtt_info->radar_config.range_resolution_m);
     }
 
-    printf("}\n");
+    is_written = is_written && protocol_printf("}\n");
+
+    if (is_written && !protocol_host_is_ready)
+    {
+        protocol_host_is_ready = true;
+        protocol_host_session_number++;
+        if (protocol_write_callback != NULL)
+        {
+            printf("[protocol] host ready: streaming radar frames\r\n");
+        }
+    }
 }
 
 
@@ -431,7 +599,7 @@ static uint32_t command_handler(protocol_message_t* message, uint32_t counter)
             break;
     }
 
-    printf("{\"cmd\": { \"id\": %d, \"state\": %" PRIu32 " }}\n", message->cmd_id, result);
+    (void)protocol_printf("{\"cmd\": { \"id\": %d, \"state\": %" PRIu32 " }}\n", message->cmd_id, result);
 
     if (result && (zoning_config != NULL))
     {
@@ -479,7 +647,9 @@ static uint16_t calculate_crc(const uint8_t* data, uint16_t length)
 
 static uint32_t get_system_clock_frequency(void)
 {
-    #if defined(COMPONENT_CM4)
+    #if defined(XENSIV_PLATFORM_ARMINO)
+    return armino_protocol_cpu_frequency();
+    #elif defined(COMPONENT_CM4)
     return SystemCoreClock;
     #else
     //#error "SystemCoreClock not defined"
@@ -490,7 +660,9 @@ static uint32_t get_system_clock_frequency(void)
 
 static const char* get_system_cpu_type(void)
 {
-    #if defined(COMPONENT_CM4)
+    #if defined(XENSIV_PLATFORM_ARMINO)
+    return "Cortex-M33";
+    #elif defined(COMPONENT_CM4)
     return "Cortex-M4";
     #else
     //TODO: error case appears on qemu

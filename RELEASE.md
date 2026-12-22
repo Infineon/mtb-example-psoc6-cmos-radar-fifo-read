@@ -12,6 +12,12 @@ This code example demonstrates reading the raw radar data from the fifo of the X
 
 ## What's Changed?
 
+### 2.0.0
+
+#### Change
+- Reorganized the README with clearer setup and operation guidance for capturing raw radar data over SEGGER RTT
+- Added shared ModusToolbox, CSK, firmware overview, JSON protocol and legal guides to the package, and updated the running-firmware screenshots
+
 ### 1.1.7
 
 #### Add
